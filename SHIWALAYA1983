@@ -1,0 +1,583 @@
+//+------------------------------------------------------------------+
+//| INPUT PARAMETERS                                                 |
+//+------------------------------------------------------------------+
+
+// --- Money Management ---
+input double InpFixedLotSize = 0.01;          // Fixed lot size
+
+// --- Stop Loss & Take Profit ---
+input bool   InpUsePtsSLTP = true;            // If true, use InpSL_Pts/InpTP_Pts
+input int    InpSL_Points = 2000;             // Stop Loss distance (points)
+input int    InpTP_Points = 3000;             // Take Profit distance (points)
+
+// --- Trailing Stop ---
+input bool   InpEnableTrailing = true;        // Enable trailing stop
+input int    InpTrailingStart = 800;          // Start trailing once profit >= this (points)
+input int    InpTrailingDist = 400;           // Distance from price when trailing (points)
+
+// --- Market Bias Filter (H1/H4) ---
+input bool   InpFilterBias = true;            // Filter by H1/H4 bias
+input int    InpEMAPeriod = 50;               // EMA period for bias
+input bool   InpAlignBoth = true;             // true: H1 & H4 must align; false: H4 only
+
+// --- Entry Timeframe Restriction ---
+input bool   InpOnlyM15M5 = true;             // true: only allow entries on M15/M5
+
+// --- End of Day Close ---
+input bool   InpCloseAtEnd = true;            // Close all trades for this symbol at end of day
+input int    InpCloseHour = 23;               // Broker server time hour to close
+input int    InpCloseMinute = 59;             // Broker server time minute to close
+
+// --- Min Points Adjustment ---
+input int    InpMinPctIncrease = 30;          // Increase minPts by this % (0..100)
+
+// --- Trading Time Window ---
+input bool   InpUseTimeWindow = false;        // If true, only trade between start/end hours
+input int    InpStartHour = 12;               // Start hour (0..23) server time
+input int    InpEndHour = 17;                 // End hour (server time)
+
+// --- Session-of-Formation Filter (FVGs) ---
+input bool   InpUseSessionFilter = false;     // Enable session-of-formation filter
+input bool   InpAllowAsianFVGs = true;        // allow Asian-session FVGs
+input bool   InpAllowLondonFVGs = true;       // allow London-session FVGs
+input bool   InpAllowNYFVGs = true;           // allow NewYork-session FVGs
+
+// --- Session Time Definitions (server time) ---
+input int    InpAsiaStart = 22;               // Asia start hour (22:00)
+input int    InpAsiaEnd = 7;                  // Asia end hour (07:00)
+input int    InpLondonStart = 7;              // London start hour (07:00)
+input int    InpLondonEnd = 12;               // London end hour (12:00)
+input int    InpNYStart = 12;                 // NewYork start hour (12:00)
+input int    InpNYEnd = 21;                   // NewYork end hour (21:00)
+
+// --- Trading Days ---
+input bool   InpTradeSunday = false;
+input bool   InpTradeMonday = true;
+input bool   InpTradeTuesday = true;
+input bool   InpTradeWednesday = true;
+input bool   InpTradeThursday = true;
+input bool   InpTradeFriday = true;
+
+//+------------------------------------------------------------------+
+//| GLOBAL VARIABLES                                                 |
+//+------------------------------------------------------------------+
+double point;
+int    slippage = 30;
+ulong  magicNumber = 20260115;
+string comment = "UltimateGapRush";
+
+// FVG Structure
+struct SFVG
+{
+   double high;
+   double low;
+   datetime time;
+   int session; // 0=Asian, 1=London, 2=NY
+   bool isBullish; // true=bullish FVG, false=bearish FVG
+};
+
+SFVG lastFVG;
+bool hasFVG = false;
+
+//+------------------------------------------------------------------+
+//| Expert initialization function                                   |
+//+------------------------------------------------------------------+
+int OnInit()
+{
+   point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   if(point == 0) point = 0.00001;
+   
+   // Validate inputs
+   if(InpFixedLotSize <= 0)
+   {
+      Print("Invalid lot size");
+      return INIT_PARAMETERS_INCORRECT;
+   }
+   
+   Print("Ultimate Gap Rush IFVG EA initialized");
+   return INIT_SUCCEEDED;
+}
+
+//+------------------------------------------------------------------+
+//| Expert deinitialization function                                 |
+//+------------------------------------------------------------------+
+void OnDeinit(const int reason)
+{
+   Print("EA deinitialized, reason: ", reason);
+}
+
+//+------------------------------------------------------------------+
+//| Expert tick function                                             |
+//+------------------------------------------------------------------+
+void OnTick()
+{
+   // 1. Check if trading allowed today
+   if(!IsAllowedDay()) return;
+   
+   // 2. Check time window (if enabled)
+   if(InpUseTimeWindow && !IsWithinTimeWindow()) return;
+   
+   // 3. Close all trades at end of day (if enabled)
+   if(InpCloseAtEnd && ShouldCloseEndOfDay())
+   {
+      CloseAllTrades();
+      return;
+   }
+   
+   // 4. Entry logic only on M15/M5 (if enabled)
+   if(InpOnlyM15M5 && !IsM15orM5()) return;
+   
+   // 5. Detect IFVG/Gap Rush signal
+   if(DetectIFVGSignal())
+   {
+      // 6. Check H1/H4 bias (if enabled)
+      if(InpFilterBias && !IsBiasValid()) return;
+      
+      // 7. Check session filter for FVGs (if enabled)
+      if(InpUseSessionFilter && !IsFVGSessionAllowed(lastFVG.session)) return;
+      
+      // 8. Execute trade
+      ExecuteTrade();
+   }
+   
+   // 9. Trailing stop management for existing positions
+   if(InpEnableTrailing)
+   {
+      ManageTrailingStop();
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Check if trading is allowed on current day                       |
+//+------------------------------------------------------------------+
+bool IsAllowedDay()
+{
+   int day = DayOfWeek();
+   switch(day)
+   {
+      case 0: return InpTradeSunday;
+      case 1: return InpTradeMonday;
+      case 2: return InpTradeTuesday;
+      case 3: return InpTradeWednesday;
+      case 4: return InpTradeThursday;
+      case 5: return InpTradeFriday;
+      case 6: return false; // Saturday
+      default: return false;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Check if current time is within trading window                   |
+//+------------------------------------------------------------------+
+bool IsWithinTimeWindow()
+{
+   datetime now = TimeCurrent();
+   MqlDateTime tm;
+   TimeToStruct(now, tm);
+   
+   int currentHour = tm.hour;
+   
+   if(InpStartHour <= InpEndHour)
+   {
+      return (currentHour >= InpStartHour && currentHour < InpEndHour);
+   }
+   else
+   {
+      // Overnight window
+      return (currentHour >= InpStartHour || currentHour < InpEndHour);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Check if current timeframe is M15 or M5                          |
+//+------------------------------------------------------------------+
+bool IsM15orM5()
+{
+   ENUM_TIMEFRAMES tf = Period();
+   return (tf == PERIOD_M15 || tf == PERIOD_M5);
+}
+
+//+------------------------------------------------------------------+
+//| Check if should close at end of day                              |
+//+------------------------------------------------------------------+
+bool ShouldCloseEndOfDay()
+{
+   datetime now = TimeCurrent();
+   MqlDateTime tm;
+   TimeToStruct(now, tm);
+   
+   return (tm.hour == InpCloseHour && tm.min >= InpCloseMinute);
+}
+
+//+------------------------------------------------------------------+
+//| Close all trades for current symbol                             |
+//+------------------------------------------------------------------+
+void CloseAllTrades()
+{
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(PositionSelectByTicket(ticket))
+      {
+         if(PositionGetString(POSITION_SYMBOL) == _Symbol && 
+            PositionGetInteger(POSITION_MAGIC) == magicNumber)
+         {
+            bool closed = PositionClose(ticket, slippage);
+            if(closed)
+               Print("Position closed at end of day: ", ticket);
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Detect IFVG (Inverse Fair Value Gap) / Gap Rush Signal           |
+//+------------------------------------------------------------------+
+bool DetectIFVGSignal()
+{
+   // We need at least 5 candles for detection
+   if(Bars(_Symbol, PERIOD_CURRENT) < 10) return false;
+   
+   double high[], low[], close[];
+   ArraySetAsSeries(high, true);
+   ArraySetAsSeries(low, true);
+   ArraySetAsSeries(close, true);
+   
+   CopyHigh(_Symbol, PERIOD_CURRENT, 0, 10, high);
+   CopyLow(_Symbol, PERIOD_CURRENT, 0, 10, low);
+   CopyClose(_Symbol, PERIOD_CURRENT, 0, 10, close);
+   
+   // Detect Bullish FVG (Gap Up): low[current] > high[current+2]
+   // Price gaps above previous candle range - potential continuation
+   for(int i = 2; i < 8; i++)
+   {
+      // Bullish IFVG: Current low > previous high (gap up)
+      if(low[i] > high[i+2])
+      {
+         double gapSize = (low[i] - high[i+2]) / point;
+         int minGapPoints = 50 + (50 * InpMinPctIncrease / 100);
+         
+         if(gapSize >= minGapPoints)
+         {
+            hasFVG = true;
+            lastFVG.high = high[i+2];
+            lastFVG.low = low[i];
+            lastFVG.time = iTime(_Symbol, PERIOD_CURRENT, i);
+            lastFVG.isBullish = true;
+            lastFVG.session = GetSession(lastFVG.time);
+            
+            Print("Bullish IFVG detected! Gap: ", gapSize, " points");
+            return true;
+         }
+      }
+      
+      // Bearish IFVG: Current high < previous low (gap down)
+      if(high[i] < low[i+2])
+      {
+         double gapSize = (low[i+2] - high[i]) / point;
+         int minGapPoints = 50 + (50 * InpMinPctIncrease / 100);
+         
+         if(gapSize >= minGapPoints)
+         {
+            hasFVG = true;
+            lastFVG.high = high[i];
+            lastFVG.low = low[i+2];
+            lastFVG.time = iTime(_Symbol, PERIOD_CURRENT, i);
+            lastFVG.isBullish = false;
+            lastFVG.session = GetSession(lastFVG.time);
+            
+            Print("Bearish IFVG detected! Gap: ", gapSize, " points");
+            return true;
+         }
+      }
+   }
+   
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Get trading session based on time                                |
+//+------------------------------------------------------------------+
+int GetSession(datetime time)
+{
+   MqlDateTime tm;
+   TimeToStruct(time, tm);
+   int hour = tm.hour;
+   
+   // Asian session
+   if(InpAsiaStart > InpAsiaEnd)
+   {
+      if(hour >= InpAsiaStart || hour < InpAsiaEnd)
+         return 0; // Asian
+   }
+   else
+   {
+      if(hour >= InpAsiaStart && hour < InpAsiaEnd)
+         return 0;
+   }
+   
+   // London session
+   if(InpLondonStart < InpLondonEnd)
+   {
+      if(hour >= InpLondonStart && hour < InpLondonEnd)
+         return 1; // London
+   }
+   
+   // NY session
+   if(InpNYStart < InpNYEnd)
+   {
+      if(hour >= InpNYStart && hour < InpNYEnd)
+         return 2; // New York
+   }
+   
+   return -1; // Unknown session
+}
+
+//+------------------------------------------------------------------+
+//| Check if FVG session is allowed                                  |
+//+------------------------------------------------------------------+
+bool IsFVGSessionAllowed(int session)
+{
+   switch(session)
+   {
+      case 0: return InpAllowAsianFVGs;
+      case 1: return InpAllowLondonFVGs;
+      case 2: return InpAllowNYFVGs;
+      default: return true;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Check H1/H4 bias using EMA                                       |
+//+------------------------------------------------------------------+
+bool IsBiasValid()
+{
+   double h4Ema[], h1Ema[];
+   ArraySetAsSeries(h4Ema, true);
+   ArraySetAsSeries(h1Ema, true);
+   
+   // Get H4 EMA
+   int h4Handle = iMA(_Symbol, PERIOD_H4, InpEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   if(h4Handle == INVALID_HANDLE) return true;
+   CopyBuffer(h4Handle, 0, 0, 2, h4Ema);
+   IndicatorRelease(h4Handle);
+   
+   // Get H1 EMA
+   int h1Handle = iMA(_Symbol, PERIOD_H1, InpEMAPeriod, 0, MODE_EMA, PRICE_CLOSE);
+   if(h1Handle == INVALID_HANDLE) return true;
+   CopyBuffer(h1Handle, 0, 0, 2, h1Ema);
+   IndicatorRelease(h1Handle);
+   
+   double currentPrice = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double currentAsk = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+   
+   bool h4Bullish = (currentPrice > h4Ema[0]);
+   bool h1Bullish = (currentAsk > h1Ema[0]);
+   bool signalBullish = lastFVG.isBullish;
+   
+   if(InpAlignBoth)
+   {
+      // Both H1 and H4 must align with signal direction
+      if(signalBullish)
+         return (h1Bullish && h4Bullish);
+      else
+         return (!h1Bullish && !h4Bullish);
+   }
+   else
+   {
+      // Only H4 must align
+      if(signalBullish)
+         return h4Bullish;
+      else
+         return !h4Bullish;
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Execute trade based on IFVG signal                               |
+//+------------------------------------------------------------------+
+void ExecuteTrade()
+{
+   // Check if already have a position for this symbol
+   if(CountOpenPositions() > 0) return;
+   
+   double lotSize = InpFixedLotSize;
+   double sl = 0, tp = 0;
+   double currentPrice;
+   int tradeDirection;
+   
+   if(lastFVG.isBullish)
+   {
+      // Bullish signal - BUY
+      tradeDirection = POSITION_TYPE_BUY;
+      currentPrice = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+      
+      if(InpUsePtsSLTP)
+      {
+         sl = currentPrice - (InpSL_Points * point);
+         tp = currentPrice + (InpTP_Points * point);
+      }
+      else
+      {
+         // Use FVG levels for SL/TP
+         sl = lastFVG.low;
+         tp = currentPrice + (currentPrice - lastFVG.low) * 2;
+      }
+   }
+   else
+   {
+      // Bearish signal - SELL
+      tradeDirection = POSITION_TYPE_SELL;
+      currentPrice = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+      
+      if(InpUsePtsSLTP)
+      {
+         sl = currentPrice + (InpSL_Points * point);
+         tp = currentPrice - (InpTP_Points * point);
+      }
+      else
+      {
+         // Use FVG levels for SL/TP
+         sl = lastFVG.high;
+         tp = currentPrice - (lastFVG.high - currentPrice) * 2;
+      }
+   }
+   
+   // Open trade
+   MqlTradeRequest request = {};
+   MqlTradeResult result = {};
+   
+   request.action = TRADE_ACTION_DEAL;
+   request.symbol = _Symbol;
+   request.volume = lotSize;
+   request.type = tradeDirection;
+   request.price = currentPrice;
+   request.sl = sl;
+   request.tp = tp;
+   request.deviation = slippage;
+   request.magic = magicNumber;
+   request.comment = comment;
+   request.type_filling = ORDER_FILLING_FOK;
+   
+   if(OrderSend(request, result))
+   {
+      Print("Trade opened: ", result.order, " | Direction: ", 
+            (tradeDirection == POSITION_TYPE_BUY ? "BUY" : "SELL"));
+      Print("Entry: ", currentPrice, " | SL: ", sl, " | TP: ", tp);
+   }
+   else
+   {
+      Print("Trade failed: ", result.retcode);
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Count open positions for current symbol and magic                |
+//+------------------------------------------------------------------+
+int CountOpenPositions()
+{
+   int count = 0;
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(PositionSelectByTicket(ticket))
+      {
+         if(PositionGetString(POSITION_SYMBOL) == _Symbol && 
+            PositionGetInteger(POSITION_MAGIC) == magicNumber)
+         {
+            count++;
+         }
+      }
+   }
+   return count;
+}
+
+//+------------------------------------------------------------------+
+//| Manage trailing stop for all positions                           |
+//+------------------------------------------------------------------+
+void ManageTrailingStop()
+{
+   for(int i = 0; i < PositionsTotal(); i++)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(!PositionSelectByTicket(ticket)) continue;
+      
+      if(PositionGetString(POSITION_SYMBOL) != _Symbol) continue;
+      if(PositionGetInteger(POSITION_MAGIC) != magicNumber) continue;
+      
+      double currentSL = PositionGetDouble(POSITION_SL);
+      double currentPrice;
+      double newSL;
+      double profitPoints;
+      
+      if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_BUY)
+      {
+         currentPrice = SymbolInfoDouble(_Symbol, SYMBOL_BID);
+         profitPoints = (currentPrice - PositionGetDouble(POSITION_PRICE_OPEN)) / point;
+         
+         if(profitPoints >= InpTrailingStart)
+         {
+            newSL = currentPrice - (InpTrailingDist * point);
+            
+            // Only modify if new SL is higher than current SL
+            if(newSL > currentSL)
+            {
+               ModifyStopLoss(ticket, newSL);
+            }
+         }
+      }
+      else if(PositionGetInteger(POSITION_TYPE) == POSITION_TYPE_SELL)
+      {
+         currentPrice = SymbolInfoDouble(_Symbol, SYMBOL_ASK);
+         profitPoints = (PositionGetDouble(POSITION_PRICE_OPEN) - currentPrice) / point;
+         
+         if(profitPoints >= InpTrailingStart)
+         {
+            newSL = currentPrice + (InpTrailingDist * point);
+            
+            // Only modify if new SL is lower than current SL
+            if(newSL < currentSL || currentSL == 0)
+            {
+               ModifyStopLoss(ticket, newSL);
+            }
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
+//| Modify stop loss for a position                                  |
+//+------------------------------------------------------------------+
+bool ModifyStopLoss(ulong ticket, double newSL)
+{
+   MqlTradeRequest request = {};
+   MqlTradeResult result = {};
+   
+   request.action = TRADE_ACTION_SLTP;
+   request.position = ticket;
+   request.symbol = _Symbol;
+   request.sl = newSL;
+   request.tp = PositionGetDouble(POSITION_TP);
+   request.deviation = slippage;
+   request.magic = magicNumber;
+   
+   if(OrderSend(request, result))
+   {
+      Print("Trailing stop updated for position ", ticket, " to ", newSL);
+      return true;
+   }
+   
+   return false;
+}
+
+//+------------------------------------------------------------------+
+//| Get day of week (0=Sunday, 1=Monday, ..., 6=Saturday)           |
+//+------------------------------------------------------------------+
+int DayOfWeek()
+{
+   MqlDateTime tm;
+   TimeToStruct(TimeCurrent(), tm);
+   return tm.day_of_week;
+}
+
+//+------------------------------------------------------------------+
